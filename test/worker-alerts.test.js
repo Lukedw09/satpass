@@ -1,10 +1,11 @@
-/* Worker alert lookup, per-satellite isolation, and the test-push limit.
-   Fetch and CelesTrak are mocked. No network and no secrets. */
+/* Worker alert lookup, per-satellite isolation, the test-push limit, and the
+   cloud-cover skip. Fetch, CelesTrak, and Open-Meteo are mocked. No network
+   and no secrets. */
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker, { tleFor, alertOne, runCron } from '../worker/index.js';
 import { loadSatCore } from '../worker/core-loader.js';
-import { subscriptionId, dueWindowMs, CRON_WINDOW_MS } from '../worker/alerts.js';
+import { subscriptionId, dueWindowMs, CRON_WINDOW_MS, CLOUD_SKIP_PCT } from '../worker/alerts.js';
 
 const OMM_101292 = {
   OBJECT_NAME: 'DEMO-101292',
@@ -100,9 +101,24 @@ async function withMocks(fetchImpl, fn) {
 function passFor(sat, eventT) {
   return {
     norad: sat.norad, name: sat.name, peakMag: 1.2,
-    rise: { t: eventT, az: 90 }, max: { el: 30, az: 180 },
+    rise: { t: eventT, az: 90 }, max: { el: 30, az: 180, t: eventT },
     visible: { start: { t: eventT, az: 90 }, max: { el: 30, az: 180 }, end: { t: eventT + 60000 } }
   };
+}
+
+function hourlyForecast(cover, timeMs) {
+  const hour = Math.floor(timeMs / 3600000) * 3600000;
+  const iso = (t) => new Date(t).toISOString().slice(0, 16);
+  return {
+    hourly: {
+      time: [iso(hour - 3600000), iso(hour), iso(hour + 3600000)],
+      cloud_cover: [cover, cover, cover]
+    }
+  };
+}
+
+function meteoCalls(calls) {
+  return calls.filter(u => u.includes('api.open-meteo.com'));
 }
 
 describe('worker push alerts', { concurrency: false }, () => {
@@ -675,6 +691,219 @@ describe('worker push alerts', { concurrency: false }, () => {
       const afterFail = calls.length;
       await runCron(env);
       assert.equal(calls.length, afterFail);
+    });
+  });
+
+  test('overcast above 90% skips the push, and 90% still sends', async () => {
+    assert.equal(CLOUD_SKIP_PCT, 90);
+    const real = await loadSatCore();
+    const sub = await fakeSub('https://push.test/cloud');
+    const kv = memoryKv();
+    const env = { ALERTS: kv, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' };
+    const now = Date.parse('2026-11-18T23:34:00Z');
+    const eventT = now + 9 * 60 * 1000;
+    const laterT = now + 2 * 60 * 60 * 1000;
+    const iss = { norad: 25544, name: 'ISS (ZARYA)', satrec: { ok: true } };
+    let mode = 'later';
+    let cover = 95;
+    const core = {
+      standardMagnitude() { return null; },
+      nearestCloud: real.nearestCloud,
+      findPasses(sat) {
+        const t = mode === 'later' ? laterT : eventT;
+        return [passFor(sat, t)];
+      }
+    };
+    const catalog = new Map([[25544, iss]]);
+    const rec = () => ({
+      endpoint: sub.endpoint, keys: sub.keys,
+      lat: 34.0523, lon: -118.2537, norads: [25544],
+      leadMin: 10, visOnly: true, minMag: null, sent: {}
+    });
+    const sentKey = `25544:${Math.round(eventT / 60000)}`;
+    await withMocks((url, opts) => {
+      if (url.includes('api.open-meteo.com')) {
+        assert.match(url, /[?&]latitude=34\.05(?:&|$)/);
+        assert.match(url, /[?&]longitude=-118\.25(?:&|$)/);
+        assert.match(url, /[?&]hourly=cloud_cover(?:&|$)/);
+        assert.equal(opts.cache, 'no-store');
+        assert.ok(opts.signal instanceof AbortSignal);
+        return Response.json(hourlyForecast(cover, eventT));
+      }
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async ({ calls }) => {
+      const idle = rec();
+      const idlePayloads = await alertOne(env, core, catalog, idle, 'sub:idle', now);
+      assert.equal(idlePayloads.length, 0);
+      assert.equal(meteoCalls(calls).length, 0);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 0);
+
+      mode = 'due';
+      const overcast = rec();
+      const skipped = await alertOne(env, core, catalog, overcast, 'sub:overcast', now);
+      assert.equal(skipped.length, 0);
+      assert.equal(meteoCalls(calls).length, 1);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 0);
+      assert.equal(overcast.sent[sentKey], undefined);
+      const stored = await kv.get('sub:overcast', 'json');
+      assert.equal(stored.sent[sentKey], undefined);
+      assert.equal(kv.puts.some(p => p.key === 'cloud:34.05,-118.25'), true);
+
+      await kv.delete('cloud:34.05,-118.25');
+      cover = 40;
+      const cleared = await alertOne(env, core, catalog, overcast, 'sub:overcast', now);
+      assert.equal(cleared.length, 1);
+      assert.match(cleared[0].body, /in 10 min/);
+      assert.match(cleared[0].body, /· 40% cloud$/);
+      assert.equal(overcast.sent[sentKey], now);
+      assert.equal(meteoCalls(calls).length, 2);
+
+      const boundaryKv = memoryKv();
+      const boundaryEnv = { ...env, ALERTS: boundaryKv };
+      cover = 90;
+      const boundary = rec();
+      const sent = await alertOne(boundaryEnv, core, catalog, boundary, 'sub:boundary', now);
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].body, /· 90% cloud$/);
+      assert.equal(boundary.sent[sentKey], now);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 2);
+      const again = await alertOne(boundaryEnv, core, catalog, boundary, 'sub:boundary', now);
+      assert.equal(again.length, 0);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 2);
+    });
+  });
+
+  test('a failed cloud forecast still sends and says there is no forecast', async () => {
+    const real = await loadSatCore();
+    const sub = await fakeSub('https://push.test/cloud-miss');
+    const now = Date.parse('2026-11-18T23:34:00Z');
+    const eventT = now + 9 * 60 * 1000;
+    const sentKey = `25544:${Math.round(eventT / 60000)}`;
+    const iss = { norad: 25544, name: 'ISS (ZARYA)', satrec: { ok: true } };
+    const core = {
+      standardMagnitude() { return null; },
+      nearestCloud: real.nearestCloud,
+      findPasses(sat) { return [passFor(sat, eventT)]; }
+    };
+    const catalog = new Map([[25544, iss]]);
+    const recFor = (endpoint) => ({
+      endpoint, keys: sub.keys,
+      lat: 34.05, lon: -118.25, norads: [25544],
+      leadMin: 10, visOnly: true, minMag: null, sent: {}
+    });
+
+    const thrown = memoryKv();
+    await withMocks((url) => {
+      if (url.includes('api.open-meteo.com')) throw new Error('forecast down');
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async ({ calls, logs }) => {
+      const rec = recFor(sub.endpoint);
+      const payloads = await alertOne(
+        { ALERTS: thrown, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' },
+        core, catalog, rec, 'sub:miss', now
+      );
+      assert.equal(payloads.length, 1);
+      assert.match(payloads[0].body, / \(no cloud forecast\)$/);
+      assert.equal(rec.sent[sentKey], now);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 1);
+      assert.equal(thrown.puts.some(p => String(p.key).startsWith('cloud:')), false);
+      assert.equal(parsed(logs).some(r => r.kind === 'cloud-forecast-miss'), true);
+      assert.equal(parsed(logs).some(r => r.kind === 'push' && r.status === 201), true);
+    });
+
+    const empty = memoryKv();
+    await withMocks((url) => {
+      if (url.includes('api.open-meteo.com')) return Response.json(hourlyForecast(null, eventT));
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async () => {
+      const rec = recFor('https://push.test/cloud-empty');
+      const payloads = await alertOne(
+        { ALERTS: empty, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' },
+        core, catalog, rec, 'sub:empty', now
+      );
+      assert.equal(payloads.length, 1);
+      assert.match(payloads[0].body, / \(no cloud forecast\)$/);
+      assert.equal(rec.sent[sentKey], now);
+    });
+
+    const slow = memoryKv();
+    const started = Date.now();
+    await withMocks((url, opts) => {
+      if (url.includes('api.open-meteo.com')) {
+        const signal = opts && opts.signal;
+        assert.ok(signal instanceof AbortSignal);
+        return new Promise((resolve, reject) => {
+          const giveUp = setTimeout(() => reject(new Error('cloud fetch was not aborted')), 5000);
+          const fail = () => {
+            clearTimeout(giveUp);
+            reject(signal.reason || new Error('aborted'));
+          };
+          if (signal.aborted) fail();
+          else signal.addEventListener('abort', fail, { once: true });
+        });
+      }
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async () => {
+      const rec = recFor('https://push.test/cloud-slow');
+      const payloads = await alertOne(
+        { ALERTS: slow, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' },
+        core, catalog, rec, 'sub:slow', now
+      );
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 2500 && elapsed < 5000, `timeout was ${elapsed}ms`);
+      assert.equal(payloads.length, 1);
+      assert.match(payloads[0].body, / \(no cloud forecast\)$/);
+      assert.equal(rec.sent[sentKey], now);
+      assert.equal(slow.puts.some(p => String(p.key).startsWith('cloud:')), false);
+    });
+  });
+
+  test('a cached cloud forecast is not fetched again', async () => {
+    const real = await loadSatCore();
+    const sub = await fakeSub('https://push.test/cloud-cache');
+    const kv = memoryKv();
+    const env = { ALERTS: kv, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' };
+    const now = Date.parse('2026-11-18T23:34:00Z');
+    const eventT = now + 9 * 60 * 1000;
+    const iss = { norad: 25544, name: 'ISS (ZARYA)', satrec: { ok: true } };
+    const hst = { norad: 20580, name: 'HST', satrec: { ok: true } };
+    const core = {
+      standardMagnitude() { return null; },
+      nearestCloud: real.nearestCloud,
+      findPasses(sat) { return [passFor(sat, eventT)]; }
+    };
+    const catalog = new Map([[25544, iss], [20580, hst]]);
+    const rec = {
+      endpoint: sub.endpoint, keys: sub.keys,
+      lat: 34.0523, lon: -118.2537, norads: [25544],
+      leadMin: 10, visOnly: true, minMag: null, sent: {}
+    };
+    await withMocks((url) => {
+      if (url.includes('api.open-meteo.com')) return Response.json(hourlyForecast(40, eventT));
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async ({ calls }) => {
+      const first = await alertOne(env, core, catalog, rec, 'sub:cache', now);
+      assert.equal(first.length, 1);
+      assert.match(first[0].body, /· 40% cloud$/);
+      assert.equal(meteoCalls(calls).length, 1);
+      const put = kv.puts.find(p => p.key === 'cloud:34.05,-118.25');
+      assert.equal(put.opts.expirationTtl, 60 * 60);
+      const cached = await kv.get('cloud:34.05,-118.25', 'json');
+      assert.equal(Array.isArray(cached.samples), true);
+      assert.equal(cached.samples.some(s => s.total === 40), true);
+
+      rec.norads = [20580];
+      const second = await alertOne(env, core, catalog, rec, 'sub:cache', now);
+      assert.equal(second.length, 1);
+      assert.match(second[0].body, /· 40% cloud$/);
+      assert.equal(second[0].title, 'HST');
+      assert.equal(meteoCalls(calls).length, 1);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 2);
     });
   });
 
