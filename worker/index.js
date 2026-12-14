@@ -2,7 +2,7 @@
    The VAPID private key is env.VAPID_PRIVATE_KEY, set with `wrangler secret put`. */
 import { loadSatCore } from './core-loader.js';
 import { loadVapid, publicKeyFromPrivateJwk, sendPush } from './vapid.js';
-import { validateSubscription, subscriptionId, duePasses, dueWindowMs, pruneSent, alertPayload, testAlertPayload, CRON_WINDOW_MS } from './alerts.js';
+import { validateSubscription, subscriptionId, duePasses, dueWindowMs, pruneSent, alertPayload, cloudAlertPayload, testAlertPayload, CRON_WINDOW_MS } from './alerts.js';
 
 /* CelesTrak publishes a new GP set about every 2 hours and asks callers not to
    refetch a successful copy sooner than that. Their edge-client note also asks
@@ -17,6 +17,8 @@ const FETCH_BUDGET_MS = 45 * 1000;
 const FETCH_CONCURRENCY = 4;
 const BACKOFF_STEPS_MS = [4 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
 const TEST_PUSH_MS = 60 * 1000;
+const CLOUD_CACHE_SEC = 60 * 60;
+const CLOUD_FETCH_MS = 3 * 1000;
 const SUB_LIMIT = 20;
 const EXTRA_FETCH_CAP = 8;
 const JSON_HDR = { 'content-type': 'application/json; charset=utf-8' };
@@ -182,6 +184,7 @@ function createGate(now = Date.now()) {
   const gate = {
     deadline: now + FETCH_BUDGET_MS,
     inflight: new Map(),
+    clouds: new Map(),
     bundlePromise: null,
     async acquire() {
       while (active >= FETCH_CONCURRENCY) {
@@ -483,6 +486,111 @@ export function logPush(norad, status) {
   console.log(JSON.stringify(row));
 }
 
+function roundHundredth(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  return Math.round(x * 100) / 100;
+}
+
+function cloudCacheKey(lat, lon) {
+  return `cloud:${lat.toFixed(2)},${lon.toFixed(2)}`;
+}
+
+/** Open-Meteo hourly stamps are local to the requested timezone and have no offset. */
+function cloudHourMs(stamp) {
+  if (typeof stamp !== 'string' || !stamp) return NaN;
+  const zoned = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(stamp) ? stamp : `${stamp}Z`;
+  return Date.parse(zoned);
+}
+
+function parseCloudSamples(body) {
+  const hourly = body && body.hourly;
+  if (!hourly || !Array.isArray(hourly.time) || !Array.isArray(hourly.cloud_cover)) return null;
+  const samples = [];
+  for (let i = 0; i < hourly.time.length; i++) {
+    const t = cloudHourMs(hourly.time[i]);
+    if (!Number.isFinite(t)) continue;
+    const raw = hourly.cloud_cover[i];
+    const total = raw == null || raw === '' ? null : Number(raw);
+    samples.push({ t, total: Number.isFinite(total) ? total : null });
+  }
+  samples.sort((a, b) => a.t - b.t);
+  return samples.length ? samples : null;
+}
+
+function coverForPass(core, samples, pass) {
+  if (!samples || !core || typeof core.nearestCloud !== 'function') return null;
+  const t = pass && pass.max && pass.max.t;
+  if (!Number.isFinite(+t)) return null;
+  let hit;
+  try { hit = core.nearestCloud(samples, +t); }
+  catch { return null; }
+  if (!hit || hit.forecast === false || !Number.isFinite(+hit.total)) return null;
+  return +hit.total;
+}
+
+/**
+ * Hourly cloud cover for a location rounded to 0.01°. Cached in ALERTS for
+ * about an hour. A miss, timeout, or bad body returns null so the alert
+ * still sends. The request is not logged: its query holds the location.
+ */
+async function cloudSamplesFor(env, gate, lat, lon) {
+  const rLat = roundHundredth(lat), rLon = roundHundredth(lon);
+  if (rLat == null || rLon == null) return null;
+  const key = cloudCacheKey(rLat, rLon);
+  if (gate) {
+    if (!gate.clouds) gate.clouds = new Map();
+    const pending = gate.clouds.get(key);
+    if (pending) return pending;
+  }
+  const job = loadCloudSamples(env, key, rLat, rLon);
+  if (gate && gate.clouds) gate.clouds.set(key, job);
+  return job;
+}
+
+async function loadCloudSamples(env, key, lat, lon) {
+  try {
+    const cached = await env.ALERTS.get(key, 'json');
+    if (cached && Array.isArray(cached.samples) && cached.samples.length && Number.isFinite(cached.fetchedMs)) {
+      const age = Date.now() - cached.fetchedMs;
+      if (age >= 0 && age < CLOUD_CACHE_SEC * 1000) return cached.samples;
+    }
+  } catch { /* read the forecast again */ }
+  const params = new URLSearchParams({
+    latitude: lat.toFixed(2),
+    longitude: lon.toFixed(2),
+    hourly: 'cloud_cover',
+    timezone: 'UTC',
+    forecast_days: '2',
+    past_days: '1'
+  });
+  const url = `https://api.open-meteo.com/v1/forecast?${params}`;
+  try {
+    const res = await fetch(url, {
+      headers: celestrakHeaders(env),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(CLOUD_FETCH_MS)
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      console.log(JSON.stringify({ kind: 'cloud-forecast-miss' }));
+      return null;
+    }
+    const samples = parseCloudSamples(await res.json());
+    if (!samples) {
+      console.log(JSON.stringify({ kind: 'cloud-forecast-miss' }));
+      return null;
+    }
+    try {
+      await env.ALERTS.put(key, JSON.stringify({ fetchedMs: Date.now(), samples }), { expirationTtl: CLOUD_CACHE_SEC });
+    } catch { /* this tick can still use the samples it parsed */ }
+    return samples;
+  } catch {
+    console.log(JSON.stringify({ kind: 'cloud-forecast-miss' }));
+    return null;
+  }
+}
+
 async function alertOne(env, core, catalog, rec, keyName, now, windowMs = CRON_WINDOW_MS, gate) {
   const obs = { lat: rec.lat, lon: rec.lon, elev: 0 };
   const start = new Date(now - 60 * 1000);
@@ -492,6 +600,8 @@ async function alertOne(env, core, catalog, rec, keyName, now, windowMs = CRON_W
   let extras = 0;
   let removed = false;
   let anyDue = false;
+  const pushed = [];
+  const canCloud = !!(core && typeof core.nearestCloud === 'function');
   const tasks = [];
   for (const norad of rec.norads || []) {
     let allowNetwork = true;
@@ -514,9 +624,19 @@ async function alertOne(env, core, catalog, rec, keyName, now, windowMs = CRON_W
         });
         if (!due.length) return;
         anyDue = true;
+        // Fetch only after a pass is due, and only when SatCore can read the hours.
+        const samples = canCloud ? await cloudSamplesFor(env, ownedGate, rec.lat, rec.lon) : null;
+        if (removed) return;
         for (const item of due) {
           if (removed) return;
-          const payload = alertPayload(item, rec.leadMin);
+          const payload = canCloud
+            ? cloudAlertPayload(item, rec.leadMin, coverForPass(core, samples, item.pass))
+            : alertPayload(item, rec.leadMin);
+          if (!payload) {
+            console.log(JSON.stringify({ kind: 'push-skip', norad: item.pass.norad, reason: 'cloud' }));
+            continue;
+          }
+          pushed.push(payload);
           const res = await sendPush(env, { endpoint: rec.endpoint, keys: rec.keys }, payload);
           logPush(item.pass.norad, res.status);
           if (res.status === 404 || res.status === 410) {
@@ -532,9 +652,10 @@ async function alertOne(env, core, catalog, rec, keyName, now, windowMs = CRON_W
     })());
   }
   await Promise.all(tasks);
-  if (removed || !anyDue) return;
+  if (removed || !anyDue) return pushed;
   rec.sent = pruneSent(sent, now);
   await env.ALERTS.put(keyName, JSON.stringify(rec));
+  return pushed;
 }
 
 async function runCron(env) {
