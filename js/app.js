@@ -22,7 +22,8 @@
 
   // A place already stored in this browser replaces HOME. Opening the page does not overwrite it.
   const settings = Object.assign({ obs: { ...HOME }, days: 7, minEl: 10, sunMax: -6, visOnly: true, maxMag: null,
-    sats: DEFAULT_SATS.map(n => ({ norad: n, on: true })) }, load(LS_SET, {}));
+    skipCloudy: false, sats: DEFAULT_SATS.map(n => ({ norad: n, on: true })) }, load(LS_SET, {}));
+  settings.skipCloudy = settings.skipCloudy === true;
   let custom = load(LS_CUSTOM, {});        // norad -> {name,l1,l2,norad} for objects added by search
   let catalog = new Map();                  // norad -> rec from group downloads
   let satObjs = new Map();                  // norad -> SatCore sat
@@ -1126,6 +1127,7 @@
     $('obsName').value = o.name || ''; $('obsLat').value = o.lat; $('obsLon').value = o.lon; $('obsElev').value = o.elev;
     $('optDays').value = settings.days; $('optMinEl').value = settings.minEl; $('optSun').value = settings.sunMax; $('optVisOnly').checked = settings.visOnly;
     $('optMag').value = settings.maxMag == null ? '' : settings.maxMag;
+    if ($('alertSkipCloudy')) $('alertSkipCloudy').checked = settings.skipCloudy === true;
   }
   function nyLocalToMs(iso) {
     const [d, tm] = String(iso).split('T');
@@ -1305,7 +1307,8 @@
       subscription: sub.toJSON ? sub.toJSON() : sub,
       lat: settings.obs.lat, lon: settings.obs.lon,
       norads: chosenNorads(), leadMin: alerts.leadMin,
-      visOnly: settings.visOnly, minMag: settings.maxMag
+      visOnly: settings.visOnly, minMag: settings.maxMag,
+      skipCloudy: settings.skipCloudy === true
     };
   }
   function paintPushButtons(on) {
@@ -1469,6 +1472,13 @@
     ['optDays', 'optMinEl', 'optSun'].forEach(id => $(id).addEventListener('change', readOpts));
     $('optVisOnly').addEventListener('change', readOpts);
     $('optMag').addEventListener('input', () => { clearTimeout(magDeb); magDeb = setTimeout(readMag, 250); });
+    if ($('alertSkipCloudy')) {
+      $('alertSkipCloudy').onchange = () => {
+        settings.skipCloudy = $('alertSkipCloudy').checked === true;
+        persist();
+        schedulePushSync();
+      };
+    }
     $('magSort').onclick = () => { sortMode = sortMode === 'mag-asc' ? 'mag-desc' : sortMode === 'mag-desc' ? 'time' : 'mag-asc'; renderPasses(); };
     $('dateSort').onclick = () => { sortMode = 'time'; renderPasses(); };
     $('resetObsBtn').onclick = () => { settings.obs = { ...HOME }; bindInputs(); persist(); loadClouds(true).then(() => renderPasses()); recompute(); noteLocationDrift(); };

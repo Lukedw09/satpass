@@ -1,9 +1,10 @@
-/* Web Push alert rules, including the cloud-cover skip. No network and no
-   secrets in this file. The Worker fetches the Open-Meteo forecast and passes
-   in the cover for the hour nearest the pass's highest point. Cover above
-   CLOUD_SKIP_PCT skips that push and must not be marked sent. A missing cover
-   still sends, with " (no cloud forecast)" added to the body. Known cover at
-   or under the threshold adds the percent, for example " · 40% cloud". */
+/* Web Push alert rules, including the optional cloud-cover skip. No network
+   and no secrets in this file. The Worker fetches the Open-Meteo forecast and
+   passes in the cover for the hour nearest the pass's highest point. When
+   skipCloudy is true, cover above CLOUD_SKIP_PCT skips that push and must not
+   be marked sent. A missing skipCloudy field still sends. A missing cover
+   still sends, with " (no cloud forecast)" added to the body. Known cover
+   adds the percent, for example " · 40% cloud". */
 const LEADS = new Set([5, 10, 15]);
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 export const CRON_WINDOW_MS = 5 * 60 * 1000;
@@ -55,9 +56,15 @@ export function validateSubscription(body) {
       norads,
       leadMin,
       visOnly: body.visOnly !== false,
-      minMag
+      minMag,
+      skipCloudy: body.skipCloudy === true
     }
   };
+}
+
+/** Cloud skip is opt-in. A missing field on a record stored before the toggle still sends. */
+export function cloudSkipEnabled(rec) {
+  return !!(rec && rec.skipCloudy === true);
 }
 
 export async function subscriptionId(endpoint) {
@@ -143,15 +150,17 @@ export const CLOUD_SKIP_PCT = 90;
 /**
  * Alert to send for this cover, or null when the pass should be skipped.
  * null cover means the forecast is missing: still send, and say so.
- * The caller must not mark a null return as sent.
+ * Skip only when skipCloudy is true and cover is strictly above the threshold.
+ * A missing skip flag still sends, including for subscriptions stored before
+ * the weather toggle existed. The caller must not mark a null return as sent.
  */
-export function cloudAlertPayload(item, leadMin, cover) {
+export function cloudAlertPayload(item, leadMin, cover, skipCloudy = false) {
   const payload = alertPayload(item, leadMin);
   if (cover == null || !Number.isFinite(+cover)) {
     payload.body += ' (no cloud forecast)';
     return payload;
   }
-  if (+cover > CLOUD_SKIP_PCT) return null;
+  if (skipCloudy === true && +cover > CLOUD_SKIP_PCT) return null;
   payload.body += ` · ${Math.round(+cover)}% cloud`;
   return payload;
 }

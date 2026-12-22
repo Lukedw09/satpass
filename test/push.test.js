@@ -1,7 +1,7 @@
 /* Push subscription, alert window, and payload text. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSubscription, duePasses, dueWindowMs, formatAlertText, alertPayload, testAlertPayload, CRON_WINDOW_MS, MAX_LOOKBACK_MS } from '../worker/alerts.js';
+import { validateSubscription, duePasses, dueWindowMs, formatAlertText, alertPayload, testAlertPayload, cloudAlertPayload, cloudSkipEnabled, CRON_WINDOW_MS, MAX_LOOKBACK_MS } from '../worker/alerts.js';
 
 const sub = {
   endpoint: 'https://push.example/send/abc',
@@ -18,6 +18,19 @@ test('subscription validation rounds location and rejects bad input', async () =
   assert.equal(ok.value.lon, -118.25);
   assert.deepEqual(ok.value.norads, [25544, 20580]);
   assert.equal(ok.value.minMag, 3);
+  assert.equal(ok.value.skipCloudy, false);
+  const skipped = validateSubscription({
+    subscription: sub, lat: 34.05, lon: -118.25,
+    norads: [25544], leadMin: 10, skipCloudy: true
+  });
+  assert.equal(skipped.value.skipCloudy, true);
+  const legacy = validateSubscription({
+    subscription: sub, lat: 34.05, lon: -118.25,
+    norads: [25544], leadMin: 10
+  });
+  assert.equal(legacy.value.skipCloudy, false);
+  assert.equal(cloudSkipEnabled({}), false);
+  assert.equal(cloudSkipEnabled({ skipCloudy: true }), true);
   assert.equal(validateSubscription({ subscription: { endpoint: 'http://x', keys: sub.keys } }).error.includes('https'), true);
   assert.equal(validateSubscription({ subscription: sub, lat: 0, lon: 0, norads: [], leadMin: 10 }).error, 'Choose at least one satellite');
   assert.equal(validateSubscription({ subscription: sub, lat: 0, lon: 0, norads: [1], leadMin: 7 }).error.includes('Lead'), true);
@@ -99,6 +112,26 @@ test('due window after a skipped run reaches the previous cron and stays capped'
   assert.equal(tooOld.length, 0);
   const again = duePasses([late], { now, leadMin, windowMs, sent: { [hit[0].key]: now }, visOnly: true, minMag: null });
   assert.equal(again.length, 0);
+});
+
+test('cloud skip is opt-in, and a missing forecast still sends', () => {
+  const eventT = Date.parse('2026-11-15T23:42:00Z');
+  const item = {
+    key: '25544:1', eventT,
+    pass: {
+      norad: 25544, name: 'ISS (ZARYA)', peakMag: -3.14,
+      rise: { t: eventT, az: 315 }, max: { el: 54.2, t: eventT },
+      visible: { start: { t: eventT, az: 315 }, max: { el: 54.2, t: eventT } }
+    }
+  };
+  const legacy = cloudAlertPayload(item, 10, 95);
+  assert.equal(legacy.body.endsWith('· 95% cloud'), true);
+  const disabled = cloudAlertPayload(item, 10, 95, false);
+  assert.equal(disabled.body.endsWith('· 95% cloud'), true);
+  assert.equal(cloudAlertPayload(item, 10, 95, true), null);
+  assert.equal(cloudAlertPayload(item, 10, 90, true).body.endsWith('· 90% cloud'), true);
+  const missing = cloudAlertPayload(item, 10, null, true);
+  assert.equal(missing.body.endsWith('(no cloud forecast)'), true);
 });
 
 test('test push payload says it is a test', () => {

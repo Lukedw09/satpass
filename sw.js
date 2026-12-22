@@ -1,6 +1,6 @@
 /* SatPass service worker. App shell is cached for offline launch.
    CelesTrak and Open-Meteo are not cached here; the page keeps those in localStorage. */
-const CACHE = 'satpass-shell-v2';
+const CACHE = 'satpass-shell-v3';
 const SHELL = [
   '/',
   '/css/style.css',
