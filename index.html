@@ -61,6 +61,8 @@
         </select>
       </label>
       <label class="check"><input id="alertIss" type="checkbox"> Notify me for all visible ISS passes</label>
+      <label class="check"><input id="alertSkipCloudy" type="checkbox"> Skip closed-tab alerts when cloud cover is above 90%</label>
+      <p class="hint">Leave that unchecked to keep every due pass notice. A missing forecast still sends, and the notice says so.</p>
       <div class="btns">
         <button type="button" id="pushBtn" class="ghost">Alert me when closed</button>
         <button type="button" id="pushOffBtn" class="ghost" hidden>Stop closed-tab alerts</button>

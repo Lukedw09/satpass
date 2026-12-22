@@ -2,7 +2,7 @@
    The VAPID private key is env.VAPID_PRIVATE_KEY, set with `wrangler secret put`. */
 import { loadSatCore } from './core-loader.js';
 import { loadVapid, publicKeyFromPrivateJwk, sendPush } from './vapid.js';
-import { validateSubscription, subscriptionId, duePasses, dueWindowMs, pruneSent, alertPayload, cloudAlertPayload, testAlertPayload, CRON_WINDOW_MS } from './alerts.js';
+import { validateSubscription, subscriptionId, duePasses, dueWindowMs, pruneSent, alertPayload, cloudAlertPayload, cloudSkipEnabled, testAlertPayload, CRON_WINDOW_MS } from './alerts.js';
 
 /* CelesTrak publishes a new GP set about every 2 hours and asks callers not to
    refetch a successful copy sooner than that. Their edge-client note also asks
@@ -625,12 +625,21 @@ async function alertOne(env, core, catalog, rec, keyName, now, windowMs = CRON_W
         if (!due.length) return;
         anyDue = true;
         // Fetch only after a pass is due, and only when SatCore can read the hours.
-        const samples = canCloud ? await cloudSamplesFor(env, ownedGate, rec.lat, rec.lon) : null;
+        // A forecast miss stays null so this pass still sends.
+        let samples = null;
+        if (canCloud) {
+          try { samples = await cloudSamplesFor(env, ownedGate, rec.lat, rec.lon); }
+          catch (err) {
+            console.log(JSON.stringify({ kind: 'cloud-forecast-miss' }));
+            samples = null;
+          }
+        }
         if (removed) return;
+        const skipCloudy = cloudSkipEnabled(rec);
         for (const item of due) {
           if (removed) return;
           const payload = canCloud
-            ? cloudAlertPayload(item, rec.leadMin, coverForPass(core, samples, item.pass))
+            ? cloudAlertPayload(item, rec.leadMin, coverForPass(core, samples, item.pass), skipCloudy)
             : alertPayload(item, rec.leadMin);
           if (!payload) {
             console.log(JSON.stringify({ kind: 'push-skip', norad: item.pass.norad, reason: 'cloud' }));

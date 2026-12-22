@@ -384,6 +384,7 @@ describe('worker push alerts', { concurrency: false }, () => {
     assert.equal(createdBody.lon, -118.25);
     const id = await subscriptionId(sub.endpoint);
     const stored = await kv.get('sub:' + id, 'json');
+    assert.equal(stored.skipCloudy, false);
     const sentAt = Date.now();
     stored.sent = { '25544:100': sentAt };
     await kv.put('sub:' + id, JSON.stringify(stored));
@@ -718,7 +719,7 @@ describe('worker push alerts', { concurrency: false }, () => {
     const rec = () => ({
       endpoint: sub.endpoint, keys: sub.keys,
       lat: 34.0523, lon: -118.2537, norads: [25544],
-      leadMin: 10, visOnly: true, minMag: null, sent: {}
+      leadMin: 10, visOnly: true, minMag: null, skipCloudy: true, sent: {}
     });
     const sentKey = `25544:${Math.round(eventT / 60000)}`;
     await withMocks((url, opts) => {
@@ -771,6 +772,107 @@ describe('worker push alerts', { concurrency: false }, () => {
       const again = await alertOne(boundaryEnv, core, catalog, boundary, 'sub:boundary', now);
       assert.equal(again.length, 0);
       assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 2);
+    });
+  });
+
+  test('legacy and skip-off subscriptions still send above 90% cloud', async () => {
+    const real = await loadSatCore();
+    const sub = await fakeSub('https://push.test/cloud-legacy');
+    const now = Date.parse('2026-11-18T23:34:00Z');
+    const eventT = now + 9 * 60 * 1000;
+    const sentKey = `25544:${Math.round(eventT / 60000)}`;
+    const iss = { norad: 25544, name: 'ISS (ZARYA)', satrec: { ok: true } };
+    const core = {
+      standardMagnitude() { return null; },
+      nearestCloud: real.nearestCloud,
+      findPasses(sat) { return [passFor(sat, eventT)]; }
+    };
+    const catalog = new Map([[25544, iss]]);
+    const envFor = (kv) => ({ ALERTS: kv, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' });
+    const base = {
+      endpoint: sub.endpoint, keys: sub.keys,
+      lat: 34.05, lon: -118.25, norads: [25544],
+      leadMin: 10, visOnly: true, minMag: null, sent: {}
+    };
+    await withMocks((url) => {
+      if (url.includes('api.open-meteo.com')) {
+        assert.match(url, /[?&]latitude=34\.05(?:&|$)/);
+        assert.match(url, /[?&]longitude=-118\.25(?:&|$)/);
+        return Response.json(hourlyForecast(95, eventT));
+      }
+      if (url.startsWith('https://push.test/')) return new Response(null, { status: 201 });
+      throw new Error('unexpected fetch ' + url);
+    }, async ({ calls }) => {
+      const legacyKv = memoryKv();
+      const legacy = { ...base };
+      const legacySent = await alertOne(envFor(legacyKv), core, catalog, legacy, 'sub:legacy', now);
+      assert.equal(legacySent.length, 1);
+      assert.match(legacySent[0].body, /· 95% cloud$/);
+      assert.equal(legacy.sent[sentKey], now);
+
+      const offKv = memoryKv();
+      const off = { ...base, skipCloudy: false, sent: {} };
+      const offSent = await alertOne(envFor(offKv), core, catalog, off, 'sub:off', now);
+      assert.equal(offSent.length, 1);
+      assert.match(offSent[0].body, /· 95% cloud$/);
+
+      const onKv = memoryKv();
+      const on = { ...base, skipCloudy: true, sent: {} };
+      const skipped = await alertOne(envFor(onKv), core, catalog, on, 'sub:on', now);
+      assert.equal(skipped.length, 0);
+      assert.equal(on.sent[sentKey], undefined);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/')).length, 2);
+    });
+  });
+
+  test('one failed forecast or subscriber does not stop the other alerts', async () => {
+    const real = await loadSatCore();
+    const subA = await fakeSub('https://push.test/cloud-a');
+    const subB = await fakeSub('https://push.test/cloud-b');
+    const kv = memoryKv();
+    const env = { ALERTS: kv, SATPASS_DEV: '1', VAPID_SUBJECT: 'mailto:demo@example.com' };
+    const now = Date.parse('2026-11-18T23:34:00Z');
+    const eventT = now + 9 * 60 * 1000;
+    const iss = { norad: 25544, name: 'ISS (ZARYA)', satrec: { ok: true } };
+    const hst = { norad: 20580, name: 'HST', satrec: { ok: true } };
+    const core = {
+      standardMagnitude() { return null; },
+      nearestCloud: real.nearestCloud,
+      findPasses(sat) {
+        if (sat.norad === 20580) throw new Error('propagation failed');
+        return [passFor(sat, eventT)];
+      }
+    };
+    const catalog = new Map([[25544, iss], [20580, hst]]);
+    await withMocks((url) => {
+      if (url.includes('api.open-meteo.com') && url.includes('latitude=34.05')) throw new Error('forecast down');
+      if (url.includes('api.open-meteo.com') && url.includes('latitude=40.71')) return Response.json(hourlyForecast(40, eventT));
+      if (url.startsWith('https://push.test/cloud-a') || url.startsWith('https://push.test/cloud-b')) {
+        return new Response(null, { status: 201 });
+      }
+      throw new Error('unexpected fetch ' + url);
+    }, async ({ calls, logs }) => {
+      const recA = {
+        endpoint: subA.endpoint, keys: subA.keys,
+        lat: 34.05, lon: -118.25, norads: [20580, 25544],
+        leadMin: 10, visOnly: true, minMag: null, skipCloudy: true, sent: {}
+      };
+      const recB = {
+        endpoint: subB.endpoint, keys: subB.keys,
+        lat: 40.71, lon: -74.01, norads: [25544],
+        leadMin: 10, visOnly: true, minMag: null, skipCloudy: true, sent: {}
+      };
+      const sentA = await alertOne(env, core, catalog, recA, 'sub:a', now);
+      const sentB = await alertOne(env, core, catalog, recB, 'sub:b', now);
+      const rows = parsed(logs);
+      assert.equal(rows.some(r => r.kind === 'sat-error' && r.norad === 20580), true);
+      assert.equal(rows.some(r => r.kind === 'cloud-forecast-miss'), true);
+      assert.equal(sentA.length, 1);
+      assert.match(sentA[0].body, / \(no cloud forecast\)$/);
+      assert.equal(sentB.length, 1);
+      assert.match(sentB[0].body, /· 40% cloud$/);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/cloud-a')).length, 1);
+      assert.equal(calls.filter(u => u.startsWith('https://push.test/cloud-b')).length, 1);
     });
   });
 
